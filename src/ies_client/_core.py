@@ -133,27 +133,55 @@ class TokenCache:
         with self._lock:
             self._entries[company] = (access_token, realm_id, expires_at)
 
-    def clear(self, company=None):
-        with self._lock:
-            if company is None:
-                self._entries.clear()
-            else:
-                name, _ = _resolve_company(company)
-                self._entries.pop(name, None)
-
-    def evict_if_present(self, company):
-        if not isinstance(company, str) or not company.strip():
+    def clear(self, company=None, on_evict=None):
+        if company is not None:
+            name, _ = _resolve_company(company)
+            with self.refresh_lock(name):
+                with self._lock:
+                    self._entries.pop(name, None)
+                if on_evict is not None:
+                    on_evict(name)
             return
+
         with self._lock:
-            self._entries.pop(company.lower(), None)
+            names = sorted(set(COMPANIES) | set(self._entries))
+        for name in names:
+            with self.refresh_lock(name):
+                with self._lock:
+                    self._entries.pop(name, None)
+                if on_evict is not None and name in COMPANIES:
+                    on_evict(name)
+
+    def evict_if_present(self, company, expected_token=None, on_evict=None):
+        if not isinstance(company, str) or not company.strip():
+            return False
+        name = company.lower()
+        if name not in COMPANIES:
+            return False
+        with self.refresh_lock(name):
+            with self._lock:
+                entry = self._entries.get(name)
+                if expected_token is not None and entry is not None:
+                    if entry[0] != expected_token:
+                        return False
+                self._entries.pop(name, None)
+            if on_evict is not None:
+                if expected_token is not None:
+                    on_evict(name, expected_token=expected_token)
+                else:
+                    on_evict(name)
+            return True
 
 
-def clear_token_cache(company=None):
+def clear_token_cache(company=None, *, _exclude=None):
     """Clear in-process access tokens across all transports (for tests or 401 refresh)."""
+    name = _resolve_company(company)[0] if company is not None else None
     with _REGISTRY_LOCK:
         caches = list(_REGISTERED_CACHES)
     for cache in caches:
-        cache.clear(company=company)
+        if _exclude is not None and cache in _exclude:
+            continue
+        cache.clear(company=name)
 
 
 def _sort_versions_desc(versions):
@@ -189,7 +217,12 @@ def _read_error_body(err):
 
 
 def _request_json(
-    req, timeout=DEFAULT_TIMEOUT, token_cache=None, company=None, on_evict=None
+    req,
+    timeout=DEFAULT_TIMEOUT,
+    token_cache=None,
+    company=None,
+    access_token=None,
+    on_evict=None,
 ):
     try:
         resp = urllib.request.urlopen(req, timeout=timeout)
@@ -197,11 +230,16 @@ def _request_json(
     except urllib.error.HTTPError as e:
         if e.code == 401:
             if token_cache is not None:
-                token_cache.evict_if_present(company)
-            if on_evict is not None and isinstance(company, str) and company.strip():
+                token_cache.evict_if_present(
+                    company, expected_token=access_token, on_evict=on_evict
+                )
+            elif on_evict is not None and isinstance(company, str) and company.strip():
                 name = company.lower()
                 if name in COMPANIES:
-                    on_evict(name)
+                    if access_token is not None:
+                        on_evict(name, expected_token=access_token)
+                    else:
+                        on_evict(name)
         # Bare str(e) is just "HTTP Error 400: Bad Request" and discards
         # QBO's actual Fault detail needed to diagnose failed calls in logs.
         body = _read_error_body(e)
@@ -323,6 +361,7 @@ def query(sql, company=None, *, get_access_fn, token_cache=None, on_evict=None):
         timeout=DEFAULT_TIMEOUT,
         token_cache=token_cache,
         company=company,
+        access_token=acc,
         on_evict=on_evict,
     )["QueryResponse"]
 
@@ -386,6 +425,7 @@ def post(
         timeout=DEFAULT_TIMEOUT,
         token_cache=token_cache,
         company=company,
+        access_token=acc,
         on_evict=on_evict,
     )
 
@@ -417,6 +457,7 @@ def graphql(
         timeout=DEFAULT_TIMEOUT,
         token_cache=token_cache,
         company=company,
+        access_token=acc,
         on_evict=on_evict,
     )
     if data.get("errors"):

@@ -60,10 +60,14 @@ def from_env():
 
 
 def clear_token_cache(company=None):
-    """Clear in-process (and active transport's on-disk) access-token caches."""
-    _core.clear_token_cache(company=company)
-    if _cached_transport is not None:
-        _cached_transport.clear_token_cache(company=company)
+    """Clear in-process and local on-disk access-token caches without probing metadata."""
+    from . import qbo_client
+
+    qbo_client.clear_token_cache(company=company)
+    _core.clear_token_cache(company=company, _exclude=(qbo_client._TOKEN_CACHE,))
+    transport = _cached_transport
+    if transport is not None and transport is not qbo_client:
+        transport.clear_token_cache(company=company)
 
 
 def get_access(company=None):

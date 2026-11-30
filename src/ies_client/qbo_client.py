@@ -17,6 +17,7 @@ requires an explicit company (or opt-in via `company=from_env()`).
 import base64
 import json
 import logging
+import math
 import os
 import secrets
 import shutil
@@ -81,12 +82,22 @@ def _read_file_cache(cfg, realm):
             data = json.load(fh)
         if not isinstance(data, dict):
             raise ValueError("token cache payload is not a JSON object")
-        exp = float(data.get("exp", 0))
+        raw_exp = data.get("exp", 0)
+        if isinstance(raw_exp, bool):
+            raise TypeError("token cache exp must be numeric, not bool")
+        exp = float(raw_exp)
+        if not math.isfinite(exp):
+            raise ValueError("token cache exp must be finite")
         access = data.get("access")
         remaining = exp - time.time()
-        if data.get("realm") == realm and access and remaining > _core.TOKEN_TTL_BUFFER_SECONDS:
+        if (
+            data.get("realm") == realm
+            and isinstance(access, str)
+            and access
+            and remaining > _core.TOKEN_TTL_BUFFER_SECONDS
+        ):
             return access, remaining
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+    except (OSError, json.JSONDecodeError, ValueError, TypeError, KeyError) as exc:
         logger.debug("Ignoring unreadable QBO token cache %s: %s", cache, exc)
     return None
 
@@ -125,12 +136,28 @@ def _write_file_cache(cfg, access, realm, expires_in):
                 pass
 
 
-def _remove_file_cache(company=None):
+def _remove_file_cache(company=None, expected_token=None):
     targets = (
         [COMPANIES[company]] if company is not None else list(COMPANIES.values())
     )
     for cfg in targets:
         cache = _cache_path(cfg)
+        if expected_token is not None:
+            try:
+                with open(cache, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except FileNotFoundError:
+                continue
+            except (OSError, json.JSONDecodeError, ValueError):
+                data = None
+            if isinstance(data, dict):
+                cached_access = data.get("access")
+                if (
+                    isinstance(cached_access, str)
+                    and cached_access
+                    and cached_access != expected_token
+                ):
+                    continue
         try:
             os.unlink(cache)
         except FileNotFoundError:
@@ -219,9 +246,7 @@ def _grant(basic, rt):
 
 def clear_token_cache(company=None):
     """Clear in-process and on-disk access-token caches (all companies or one company)."""
-    name = _company(company)[0] if company is not None else None
-    _TOKEN_CACHE.clear(company=name)
-    _remove_file_cache(company=name)
+    _TOKEN_CACHE.clear(company=company, on_evict=_remove_file_cache)
 
 
 def get_access(company=None):

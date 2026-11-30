@@ -11,5 +11,4 @@ Scripts may explicitly select environment configuration with from_env(),
 which validates QBO_COMPANY and logs the selected name at INFO. Pass the
 returned name to each request. All five existing companies remain supported.
 
-See README.md for migration examples and docs/caller-inventory.md for the
-read-only local caller inventory. This major bump replaces 0.1.0.
+See README.md for migration examples. This major bump replaces 0.1.0.
