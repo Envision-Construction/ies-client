@@ -24,6 +24,7 @@ GRAPHQL_URL = "https://qb.api.intuit.com/graphql"
 
 DEFAULT_TIMEOUT = 30
 METADATA_TIMEOUT = 5
+DEFAULT_METADATA_HOST = "metadata.google.internal"
 TOKEN_TTL_BUFFER_SECONDS = 120
 
 # Each company connects through its own dedicated Intuit Developer app with
@@ -69,6 +70,41 @@ COMPANIES = {
 
 _REGISTERED_CACHES = []
 _REGISTRY_LOCK = threading.Lock()
+
+
+def _metadata_base_url(host=None):
+    raw = os.environ.get("GCE_METADATA_HOST", "") if host is None else host
+    value = raw.strip() if isinstance(raw, str) else ""
+    if not value:
+        return f"http://{DEFAULT_METADATA_HOST}"
+    if "\\" in value or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError(f"invalid GCE_METADATA_HOST {raw!r}")
+    candidate = value if "://" in value else f"http://{value}"
+    try:
+        parsed = urllib.parse.urlsplit(candidate)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"invalid GCE_METADATA_HOST {raw!r}") from exc
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or not parsed.netloc
+        or parsed.netloc.endswith(":")
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(f"invalid GCE_METADATA_HOST {raw!r}")
+    hostname = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    authority = f"{hostname}:{port}" if port is not None else hostname
+    return f"{parsed.scheme}://{authority}"
+
+
+def _metadata_url(path, host=None):
+    suffix = path if path.startswith("/") else f"/{path}"
+    return f"{_metadata_base_url(host=host)}{suffix}"
 
 
 def _resolve_company(company):

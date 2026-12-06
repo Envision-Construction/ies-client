@@ -38,6 +38,7 @@ def _build_standalone_core():
     graphql_url = "https://qb.api.intuit.com/graphql"
     default_timeout = 30
     metadata_timeout = 5
+    default_metadata_host = "metadata.google.internal"
     token_ttl_buffer_seconds = 120
 
     companies = {
@@ -77,6 +78,41 @@ def _build_standalone_core():
             "cache": ".qbo_token_cache_pv.json",
         },
     }
+
+    def _metadata_base_url(host=None):
+        raw = os.environ.get("GCE_METADATA_HOST", "") if host is None else host
+        value = raw.strip() if isinstance(raw, str) else ""
+        if not value:
+            return f"http://{default_metadata_host}"
+        if "\\" in value or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in value):
+            raise ValueError(f"invalid GCE_METADATA_HOST {raw!r}")
+        candidate = value if "://" in value else f"http://{value}"
+        try:
+            parsed = urllib.parse.urlsplit(candidate)
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError(f"invalid GCE_METADATA_HOST {raw!r}") from exc
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.hostname
+            or not parsed.netloc
+            or parsed.netloc.endswith(":")
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path not in ("", "/")
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError(f"invalid GCE_METADATA_HOST {raw!r}")
+        hostname = (
+            f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+        )
+        authority = f"{hostname}:{port}" if port is not None else hostname
+        return f"{parsed.scheme}://{authority}"
+
+    def _metadata_url(path, host=None):
+        suffix = path if path.startswith("/") else f"/{path}"
+        return f"{_metadata_base_url(host=host)}{suffix}"
 
     def _resolve_company(company):
         if not isinstance(company, str) or not company.strip():
@@ -417,9 +453,12 @@ def _build_standalone_core():
         GRAPHQL_URL=graphql_url,
         DEFAULT_TIMEOUT=default_timeout,
         METADATA_TIMEOUT=metadata_timeout,
+        DEFAULT_METADATA_HOST=default_metadata_host,
         TOKEN_TTL_BUFFER_SECONDS=token_ttl_buffer_seconds,
         COMPANIES=companies,
         TokenCache=_TokenCache,
+        _metadata_base_url=_metadata_base_url,
+        _metadata_url=_metadata_url,
         _resolve_company=_resolve_company,
         from_env=_from_env,
         _sort_versions_desc=_sort_versions_desc,
@@ -459,10 +498,13 @@ def _load_core():
 _core = _load_core()
 
 PROJECT = _core.PROJECT
-METADATA_TOKEN_URL = (
-    "http://metadata.google.internal/computeMetadata/v1/instance/"
-    "service-accounts/default/token"
+_METADATA_TOKEN_PATH = (
+    "/computeMetadata/v1/instance/service-accounts/default/token"
 )
+_DEFAULT_METADATA_TOKEN_URL = (
+    f"http://{_core.DEFAULT_METADATA_HOST}{_METADATA_TOKEN_PATH}"
+)
+METADATA_TOKEN_URL = _DEFAULT_METADATA_TOKEN_URL
 SM_BASE = f"https://secretmanager.googleapis.com/v1/projects/{PROJECT}/secrets"
 INTUIT_TOKEN_URL = _core.INTUIT_TOKEN_URL
 COMPANIES = _core.COMPANIES
@@ -479,9 +521,15 @@ def from_env():
     return _core.from_env(logger_name=globals().get("__name__", "qbo_client_rest"))
 
 
+def _metadata_token_url():
+    if METADATA_TOKEN_URL != _DEFAULT_METADATA_TOKEN_URL:
+        return METADATA_TOKEN_URL
+    return _core._metadata_url(_METADATA_TOKEN_PATH)
+
+
 def _gce_token():
     req = urllib.request.Request(
-        METADATA_TOKEN_URL, headers={"Metadata-Flavor": "Google"}
+        _metadata_token_url(), headers={"Metadata-Flavor": "Google"}
     )
     resp = urllib.request.urlopen(req, timeout=_core.METADATA_TIMEOUT)
     return json.loads(_core._read_response(resp))["access_token"]
