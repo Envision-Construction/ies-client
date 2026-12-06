@@ -5,6 +5,7 @@ import io
 import json
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -846,37 +847,568 @@ class ImportHygieneAndAutoTransportTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=f"stderr:\n{proc.stderr}")
 
+    def _clean_transport_env(self, extra=None):
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k != "IES_TRANSPORT" and k not in ies_client._GCP_ENV_VARS
+        }
+        if extra:
+            env.update(extra)
+        return patch.dict(os.environ, env, clear=True)
+
     def test_lazy_auto_transport_selects_rest_when_metadata_reachable_and_caches(self):
         probe_resp = Mock()
         probe_resp.read.return_value = b"123456"
-        with patch.object(ies_client.urllib.request, "urlopen", return_value=probe_resp) as probe, \
+        with self._clean_transport_env(), \
+             patch.object(ies_client.urllib.request, "urlopen", return_value=probe_resp) as probe, \
              patch.object(qbo_client_rest, "get_access", return_value=("rest-tok", "r1")) as rest_access, \
              patch.object(qbo_client_rest, "query", return_value={"Invoice": []}) as rest_query, \
              patch.object(qbo_client, "get_access", side_effect=AssertionError("should not call gcloud")):
             self.assertEqual(ies_client.get_access("envision"), ("rest-tok", "r1"))
             self.assertEqual(ies_client.query("SELECT * FROM Invoice", company="envision"), {"Invoice": []})
-        # Metadata probed exactly once with explicit timeout=5.
+        # Metadata probed exactly once with explicit timeout=5 and permanently cached.
         probe.assert_called_once()
         self.assertEqual(probe.call_args.kwargs["timeout"], 5)
+        self.assertIs(ies_client._cached_transport, qbo_client_rest)
+        self.assertIsNone(ies_client._cached_transport_expires_at)
         rest_access.assert_called_once_with("envision")
         rest_query.assert_called_once_with("SELECT * FROM Invoice", company="envision")
 
     def test_lazy_auto_transport_falls_back_to_gcloud_when_metadata_unreachable(self):
-        with patch.object(
-            ies_client.urllib.request,
-            "urlopen",
-            side_effect=urllib.error.URLError("no metadata"),
-        ) as probe, \
+        dns_err = urllib.error.URLError(
+            socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+        )
+        with self._clean_transport_env(), \
+             patch.object(ies_client.shutil, "which", return_value="/usr/bin/gcloud"), \
+             patch.object(
+                 ies_client.urllib.request,
+                 "urlopen",
+                 side_effect=dns_err,
+             ) as probe, \
              patch.object(qbo_client, "query_all", return_value=[{"Id": "1"}]) as local_query_all, \
              patch.object(qbo_client, "graphql", return_value={"ok": True}) as local_gql, \
              patch.object(qbo_client_rest, "query_all", side_effect=AssertionError("should not call rest")):
             self.assertEqual(ies_client.query_all("Vendor", company="oversight"), [{"Id": "1"}])
             self.assertEqual(ies_client.graphql("query { ok }", company="oversight"), {"ok": True})
         probe.assert_called_once()
+        self.assertIs(ies_client._cached_transport, qbo_client)
+        self.assertIsNotNone(ies_client._cached_transport_expires_at)
         local_query_all.assert_called_once_with(
             "Vendor", where=None, order_by=None, page_size=1000, company="oversight"
         )
         local_gql.assert_called_once_with("query { ok }", variables=None, company="oversight")
+
+    def test_cloud_run_and_gce_env_indicators_select_rest_directly_and_survive_metadata_hiccup(self):
+        for var in ies_client._GCP_ENV_VARS:
+            with self.subTest(env_var=var):
+                ies_client._reset_transport_cache()
+                _core.clear_token_cache()
+                with self._clean_transport_env({var: "active-value"}), \
+                     patch.object(qbo_client, "GCLOUD", None), \
+                     patch.object(ies_client.shutil, "which", return_value=None), \
+                     patch.object(
+                         ies_client.urllib.request,
+                         "urlopen",
+                         side_effect=AssertionError("GCP env indicator should select REST without probing"),
+                     ), \
+                     patch.object(
+                         qbo_client,
+                         "get_access",
+                         side_effect=AssertionError("must never fall back to CLI in Cloud Run / GCE"),
+                     ), \
+                     patch.object(
+                         qbo_client_rest,
+                         "_gce_token",
+                         side_effect=[TimeoutError("transient metadata hiccup"), "gtok"],
+                     ) as gce_tok, \
+                     patch.object(
+                         qbo_client_rest,
+                         "_sm_get",
+                         side_effect=lambda g, s, v="latest": s,
+                     ), \
+                     patch.object(qbo_client_rest, "_sm_versions", return_value=["1"]), \
+                     patch.object(
+                         qbo_client_rest,
+                         "_grant",
+                         return_value={"access_token": "rest-recovered", "expires_in": 3600},
+                     ):
+                    with self.assertRaises(TimeoutError):
+                        ies_client.get_access("envision")
+                    self.assertEqual(
+                        ies_client.get_access("envision"),
+                        ("rest-recovered", "qbo-realm-id"),
+                    )
+                self.assertEqual(gce_tok.call_count, 2)
+
+        # Whitespace-only GCP env var must not be treated as active.
+        ies_client._reset_transport_cache()
+        dns_err = urllib.error.URLError(
+            socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+        )
+        with self._clean_transport_env({"K_SERVICE": "   "}), \
+             patch.object(ies_client.shutil, "which", return_value="/usr/bin/gcloud"), \
+             patch.object(ies_client.urllib.request, "urlopen", side_effect=dns_err) as probe:
+            self.assertIs(ies_client._get_transport(), qbo_client)
+        probe.assert_called_once()
+
+    def test_transient_metadata_failure_in_cli_free_container_does_not_pin_cli_and_recovers(self):
+        probe_ok = Mock()
+        probe_ok.read.return_value = b"123456"
+        failures = [
+            ("timeout_error", TimeoutError("timed out")),
+            ("urlerror_timeout", urllib.error.URLError(TimeoutError("timed out"))),
+            (
+                "dns_eai_again",
+                urllib.error.URLError(
+                    socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+                ),
+            ),
+            (
+                "http_503",
+                urllib.error.HTTPError(
+                    ies_client._METADATA_PROBE_URL,
+                    503,
+                    "Service Unavailable",
+                    {},
+                    io.BytesIO(b"busy"),
+                ),
+            ),
+            (
+                "dns_noname_without_gcloud",
+                urllib.error.URLError(
+                    socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+                ),
+            ),
+        ]
+        for label, failure in failures:
+            with self.subTest(failure=label):
+                ies_client._reset_transport_cache()
+                _core.clear_token_cache()
+                with self._clean_transport_env(), \
+                     patch.object(qbo_client, "GCLOUD", None), \
+                     patch.object(ies_client.shutil, "which", return_value=None), \
+                     patch.object(qbo_client.shutil, "which", return_value=None), \
+                     patch.object(
+                         ies_client.urllib.request,
+                         "urlopen",
+                         side_effect=[failure, probe_ok],
+                     ) as probe, \
+                     patch.object(
+                         qbo_client_rest,
+                         "get_access",
+                         return_value=("rest-tok", "r1"),
+                     ) as rest_access, \
+                     patch.object(
+                         qbo_client_rest,
+                         "query",
+                         return_value={"Invoice": []},
+                     ) as rest_query:
+                    # First call hits transient probe failure in CLI-free container -> fails without pinning CLI.
+                    with self.assertRaises(FileNotFoundError):
+                        ies_client.get_access("envision")
+                    self.assertIsNone(ies_client._cached_transport)
+
+                    # Once metadata responds, next call re-probes and recovers to qbo_client_rest.
+                    self.assertEqual(ies_client.get_access("envision"), ("rest-tok", "r1"))
+                    self.assertIs(ies_client._cached_transport, qbo_client_rest)
+                    self.assertIsNone(ies_client._cached_transport_expires_at)
+
+                    # Subsequent calls reuse positively cached qbo_client_rest without re-probing.
+                    self.assertEqual(
+                        ies_client.query("SELECT * FROM Invoice", company="envision"),
+                        {"Invoice": []},
+                    )
+                self.assertEqual(probe.call_count, 2)
+                rest_access.assert_called_once_with("envision")
+                rest_query.assert_called_once_with("SELECT * FROM Invoice", company="envision")
+
+    def test_custom_gce_metadata_host_used_by_rest_and_auto_transport(self):
+        valid_cases = [
+            (
+                "169.254.169.254",
+                "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token",
+            ),
+            (
+                "127.0.0.1:8080",
+                "http://127.0.0.1:8080/computeMetadata/v1/instance/service-accounts/default/token",
+            ),
+            (
+                " http://127.0.0.1:8080/ ",
+                "http://127.0.0.1:8080/computeMetadata/v1/instance/service-accounts/default/token",
+            ),
+            (
+                "https://metadata.example.internal:8443",
+                "https://metadata.example.internal:8443/computeMetadata/v1/instance/service-accounts/default/token",
+            ),
+            (
+                "[::1]:8080",
+                "http://[::1]:8080/computeMetadata/v1/instance/service-accounts/default/token",
+            ),
+        ]
+        for raw_host, expected_url in valid_cases:
+            with self.subTest(gce_metadata_host=raw_host):
+                ies_client._reset_transport_cache()
+                _core.clear_token_cache()
+                with self._clean_transport_env({"GCE_METADATA_HOST": raw_host}), \
+                     patch.object(
+                         ies_client.urllib.request,
+                         "urlopen",
+                         side_effect=AssertionError("GCE_METADATA_HOST should select REST without probing"),
+                     ), \
+                     patch.object(
+                         qbo_client,
+                         "get_access",
+                         side_effect=AssertionError("must not fall back to CLI when GCE_METADATA_HOST is set"),
+                     ), \
+                     patch.object(
+                         qbo_client_rest.urllib.request,
+                         "urlopen",
+                         return_value=_json_response({"access_token": "custom-gtok"}),
+                     ) as meta_http, \
+                     patch.object(
+                         qbo_client_rest,
+                         "_sm_get",
+                         side_effect=lambda g, s, v="latest": f"{g}:{s}",
+                     ), \
+                     patch.object(qbo_client_rest, "_sm_versions", return_value=["1"]), \
+                     patch.object(
+                         qbo_client_rest,
+                         "_grant",
+                         return_value={"access_token": "rest-tok", "expires_in": 3600},
+                     ):
+                    self.assertEqual(
+                        ies_client.get_access("envision"),
+                        ("rest-tok", "custom-gtok:qbo-realm-id"),
+                    )
+                    self.assertEqual(
+                        ies_client._metadata_probe_url(),
+                        expected_url.replace(
+                            "/service-accounts/default/token", "/id"
+                        ),
+                    )
+                meta_http.assert_called_once()
+                req = meta_http.call_args.args[0]
+                self.assertEqual(req.full_url, expected_url)
+                self.assertEqual(req.get_header("Metadata-flavor"), "Google")
+                self.assertEqual(meta_http.call_args.kwargs["timeout"], 5)
+
+        # Unset or whitespace GCE_METADATA_HOST uses default metadata.google.internal.
+        for empty in (None, "", "   "):
+            with self.subTest(empty_host=empty):
+                extra = {} if empty is None else {"GCE_METADATA_HOST": empty}
+                with self._clean_transport_env(extra), \
+                     patch.object(
+                         qbo_client_rest.urllib.request,
+                         "urlopen",
+                         return_value=_json_response({"access_token": "default-gtok"}),
+                     ) as meta_http:
+                    self.assertEqual(qbo_client_rest._gce_token(), "default-gtok")
+                self.assertEqual(
+                    meta_http.call_args.args[0].full_url,
+                    qbo_client_rest.METADATA_TOKEN_URL,
+                )
+
+        # Explicit monkeypatch of qbo_client_rest.METADATA_TOKEN_URL still takes precedence.
+        with self._clean_transport_env({"GCE_METADATA_HOST": "127.0.0.1:8080"}), \
+             patch.object(qbo_client_rest, "METADATA_TOKEN_URL", "http://override.local/token"), \
+             patch.object(
+                 qbo_client_rest.urllib.request,
+                 "urlopen",
+                 return_value=_json_response({"access_token": "override-gtok"}),
+             ) as meta_http:
+            self.assertEqual(qbo_client_rest._gce_token(), "override-gtok")
+        self.assertEqual(
+            meta_http.call_args.args[0].full_url, "http://override.local/token"
+        )
+
+        # Malformed or unsafe GCE_METADATA_HOST values fail closed before HTTP I/O.
+        invalid_hosts = [
+            "ftp://127.0.0.1",
+            "file:///etc/passwd",
+            "http://",
+            "http://:8080",
+            "127.0.0.1:",
+            "127.0.0.1:notaport",
+            "127.0.0.1:99999",
+            "[::1",
+            "127.0.0.1/extra",
+            "127.0.0.1?q=1",
+            "127.0.0.1#frag",
+            "http://user@127.0.0.1",
+            "127.0.0.1\r\nX-Injected: 1",
+        ]
+        for bad in invalid_hosts:
+            with self.subTest(invalid_host=bad):
+                ies_client._reset_transport_cache()
+                _core.clear_token_cache()
+                with self._clean_transport_env({"GCE_METADATA_HOST": bad}), \
+                     patch.object(
+                         ies_client.urllib.request,
+                         "urlopen",
+                         side_effect=AssertionError("invalid GCE_METADATA_HOST must not probe"),
+                     ), \
+                     patch.object(
+                         qbo_client_rest.urllib.request,
+                         "urlopen",
+                         side_effect=AssertionError("invalid GCE_METADATA_HOST must not request token"),
+                     ):
+                    with self.assertRaisesRegex(ValueError, "invalid GCE_METADATA_HOST"):
+                        ies_client.get_access("envision")
+                    with self.assertRaisesRegex(ValueError, "invalid GCE_METADATA_HOST"):
+                        qbo_client_rest._gce_token()
+
+    def test_transient_metadata_timeout_with_gcloud_present_uses_short_cooldown_and_recovers(self):
+        self.assertGreater(ies_client._CLI_TRANSIENT_FALLBACK_CACHE_TTL, 0)
+        self.assertLess(
+            ies_client._CLI_TRANSIENT_FALLBACK_CACHE_TTL,
+            ies_client._CLI_FALLBACK_CACHE_TTL,
+        )
+        probe_ok = Mock()
+        probe_ok.read.return_value = b"123456"
+        transient_failures = [
+            ("timeout_error", TimeoutError("timed out")),
+            ("urlerror_timeout", urllib.error.URLError(TimeoutError("timed out"))),
+            ("connection_reset", urllib.error.URLError(ConnectionResetError(104, "reset"))),
+            (
+                "http_503",
+                urllib.error.HTTPError(
+                    ies_client._METADATA_PROBE_URL,
+                    503,
+                    "Service Unavailable",
+                    {},
+                    io.BytesIO(b"busy"),
+                ),
+            ),
+        ]
+        for label, failure in transient_failures:
+            with self.subTest(failure=label):
+                now = [200.0]
+                ies_client._reset_transport_cache()
+                with self._clean_transport_env(), \
+                     patch.object(ies_client.time, "monotonic", side_effect=lambda: now[0]), \
+                     patch.object(ies_client.shutil, "which", return_value="/usr/bin/gcloud"), \
+                     patch.object(
+                         ies_client.urllib.request,
+                         "urlopen",
+                         side_effect=[failure, probe_ok],
+                     ) as probe, \
+                     patch.object(qbo_client, "get_access", return_value=("cli-tok", "r1")) as cli_access, \
+                     patch.object(qbo_client, "query", return_value={"Invoice": []}) as cli_query, \
+                     patch.object(qbo_client_rest, "get_access", return_value=("rest-tok", "r1")) as rest_access, \
+                     patch.object(qbo_client_rest, "post", return_value={"Bill": {"Id": "1"}}) as rest_post:
+                    # First call falls back to CLI with a short retry cooldown.
+                    self.assertEqual(ies_client.get_access("envision"), ("cli-tok", "r1"))
+                    self.assertIs(ies_client._cached_transport, qbo_client)
+                    self.assertEqual(probe.call_count, 1)
+
+                    # Calls during the cooldown reuse CLI immediately without re-probing metadata.
+                    now[0] = 200.0 + ies_client._CLI_TRANSIENT_FALLBACK_CACHE_TTL - 0.5
+                    self.assertEqual(
+                        ies_client.query("SELECT * FROM Invoice", company="envision"),
+                        {"Invoice": []},
+                    )
+                    self.assertEqual(probe.call_count, 1)
+
+                    # Once the short cooldown expires, re-probes metadata and upgrades permanently to REST.
+                    now[0] = 200.0 + ies_client._CLI_TRANSIENT_FALLBACK_CACHE_TTL
+                    self.assertEqual(ies_client.get_access("envision"), ("rest-tok", "r1"))
+                    self.assertIs(ies_client._cached_transport, qbo_client_rest)
+                    self.assertIsNone(ies_client._cached_transport_expires_at)
+
+                    self.assertEqual(
+                        ies_client.post("bill", {"TotalAmt": 1}, company="envision"),
+                        {"Bill": {"Id": "1"}},
+                    )
+                self.assertEqual(probe.call_count, 2)
+                cli_access.assert_called_once_with("envision")
+                cli_query.assert_called_once_with("SELECT * FROM Invoice", company="envision")
+                rest_access.assert_called_once_with("envision")
+                rest_post.assert_called_once_with("bill", {"TotalAmt": 1}, company="envision")
+
+    def test_transient_metadata_timeout_concurrent_local_callers_probe_once(self):
+        probe_calls = [0]
+        barrier = threading.Barrier(4)
+        results = []
+        errors = []
+
+        def slow_timeout(req, timeout=None):
+            probe_calls[0] += 1
+            threading.Event().wait(0.03)
+            raise TimeoutError("metadata timed out")
+
+        def worker():
+            try:
+                barrier.wait(timeout=5)
+                results.append(ies_client.get_access("envision"))
+            except Exception as exc:
+                errors.append(exc)
+
+        with self._clean_transport_env(), \
+             patch.object(ies_client.shutil, "which", return_value="/usr/bin/gcloud"), \
+             patch.object(ies_client.urllib.request, "urlopen", side_effect=slow_timeout), \
+             patch.object(qbo_client, "get_access", return_value=("cli-tok", "r1")):
+            threads = [threading.Thread(target=worker) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(probe_calls[0], 1)
+        self.assertEqual(results, [("cli-tok", "r1")] * 4)
+
+    def test_transient_cli_cooldown_invalidated_on_cli_failure_but_kept_on_qbo_http_error(self):
+        probe_ok = Mock()
+        probe_ok.read.return_value = b"123456"
+
+        # 1) When gcloud itself fails after a transient metadata error, clear cooldown immediately.
+        for cli_err in (
+            subprocess.CalledProcessError(1, ["gcloud"]),
+            FileNotFoundError("gcloud missing"),
+        ):
+            with self.subTest(cli_error=type(cli_err).__name__):
+                ies_client._reset_transport_cache()
+                with self._clean_transport_env(), \
+                     patch.object(ies_client.shutil, "which", return_value="/usr/bin/gcloud"), \
+                     patch.object(
+                         ies_client.urllib.request,
+                         "urlopen",
+                         side_effect=[TimeoutError("timed out"), probe_ok],
+                     ) as probe, \
+                     patch.object(qbo_client, "get_access", side_effect=cli_err), \
+                     patch.object(qbo_client_rest, "get_access", return_value=("rest-tok", "r1")):
+                    with self.assertRaises(type(cli_err)):
+                        ies_client.get_access("envision")
+                    self.assertIsNone(ies_client._cached_transport)
+
+                    # Next call immediately re-probes (no cooldown wait) and upgrades to REST.
+                    self.assertEqual(ies_client.get_access("envision"), ("rest-tok", "r1"))
+                    self.assertIs(ies_client._cached_transport, qbo_client_rest)
+                self.assertEqual(probe.call_count, 2)
+
+        # 2) A QBO API HTTPError means CLI worked; cooldown must remain intact.
+        ies_client._reset_transport_cache()
+        now = [500.0]
+        with self._clean_transport_env(), \
+             patch.object(ies_client.time, "monotonic", side_effect=lambda: now[0]), \
+             patch.object(ies_client.shutil, "which", return_value="/usr/bin/gcloud"), \
+             patch.object(
+                 ies_client.urllib.request,
+                 "urlopen",
+                 side_effect=[TimeoutError("timed out")],
+             ) as probe, \
+             patch.object(
+                 qbo_client,
+                 "query",
+                 side_effect=[_http_error(400, "Bad Request", b"bad sql"), {"Invoice": []}],
+             ):
+            with self.assertRaises(urllib.error.HTTPError):
+                ies_client.query("SELECT * FROM Bad", company="envision")
+            self.assertIs(ies_client._cached_transport, qbo_client)
+            now[0] = 501.0
+            self.assertEqual(
+                ies_client.query("SELECT * FROM Invoice", company="envision"),
+                {"Invoice": []},
+            )
+        probe.assert_called_once()
+
+    def test_cli_fallback_cache_ttl_expires_and_allows_recovery(self):
+        now = [100.0]
+        dns_err = urllib.error.URLError(
+            socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+        )
+        probe_ok = Mock()
+        probe_ok.read.return_value = b"123456"
+
+        with self._clean_transport_env(), \
+             patch.object(ies_client.time, "monotonic", side_effect=lambda: now[0]), \
+             patch.object(ies_client.shutil, "which", return_value="/usr/bin/gcloud"), \
+             patch.object(
+                 ies_client.urllib.request,
+                 "urlopen",
+                 side_effect=[dns_err, probe_ok],
+             ) as probe:
+            # First call falls back to CLI and caches for TTL.
+            self.assertIs(ies_client._get_transport(), qbo_client)
+            self.assertEqual(probe.call_count, 1)
+
+            # Just before TTL expiry, cached CLI transport is reused with zero probes.
+            now[0] = 100.0 + ies_client._CLI_FALLBACK_CACHE_TTL - 0.5
+            self.assertIs(ies_client._get_transport(), qbo_client)
+            self.assertEqual(probe.call_count, 1)
+
+            # At TTL expiry, re-probes metadata and upgrades permanently to REST.
+            now[0] = 100.0 + ies_client._CLI_FALLBACK_CACHE_TTL
+            self.assertIs(ies_client._get_transport(), qbo_client_rest)
+            self.assertEqual(probe.call_count, 2)
+            self.assertIs(ies_client._cached_transport, qbo_client_rest)
+            self.assertIsNone(ies_client._cached_transport_expires_at)
+
+            # Positive REST cache never expires.
+            now[0] = 999999.0
+            self.assertIs(ies_client._get_transport(), qbo_client_rest)
+            self.assertEqual(probe.call_count, 2)
+
+    def test_explicit_ies_transport_env_override_and_validation(self):
+        # Explicit IES_TRANSPORT=rest selects REST without probing or gcloud lookup.
+        for raw in ("rest", "REST", " rest "):
+            with self.subTest(ies_transport=raw):
+                ies_client._reset_transport_cache()
+                with self._clean_transport_env({"IES_TRANSPORT": raw}), \
+                     patch.object(
+                         ies_client.urllib.request,
+                         "urlopen",
+                         side_effect=AssertionError("IES_TRANSPORT=rest must not probe metadata"),
+                     ), \
+                     patch.object(
+                         ies_client.shutil,
+                         "which",
+                         side_effect=AssertionError("IES_TRANSPORT=rest must not lookup gcloud"),
+                     ), \
+                     patch.object(qbo_client_rest, "get_access", return_value=("rest-tok", "r1")) as rest_access:
+                    self.assertEqual(ies_client.get_access("envision"), ("rest-tok", "r1"))
+                rest_access.assert_called_once_with("envision")
+
+        # Explicit IES_TRANSPORT=cli selects CLI even when K_SERVICE is set or REST was cached.
+        for raw in ("cli", "CLI", " cli "):
+            with self.subTest(ies_transport=raw):
+                ies_client._cached_transport = qbo_client_rest
+                with self._clean_transport_env({"IES_TRANSPORT": raw, "K_SERVICE": "svc"}), \
+                     patch.object(
+                         ies_client.urllib.request,
+                         "urlopen",
+                         side_effect=AssertionError("IES_TRANSPORT=cli must not probe metadata"),
+                     ), \
+                     patch.object(qbo_client, "get_access", return_value=("cli-tok", "r1")) as cli_access:
+                    self.assertEqual(ies_client.get_access("envision"), ("cli-tok", "r1"))
+                cli_access.assert_called_once_with("envision")
+
+        # Invalid IES_TRANSPORT raises ValueError before any probe or transport I/O.
+        for bad in ("invalid", "http", "gcloud", "auto"):
+            with self.subTest(invalid_ies_transport=bad):
+                ies_client._reset_transport_cache()
+                with self._clean_transport_env({"IES_TRANSPORT": bad}), \
+                     patch.object(
+                         ies_client.urllib.request,
+                         "urlopen",
+                         side_effect=AssertionError("invalid IES_TRANSPORT must fail before probing"),
+                     ):
+                    with self.assertRaisesRegex(ValueError, "invalid IES_TRANSPORT"):
+                        ies_client.get_access("envision")
+
+        # Empty or whitespace IES_TRANSPORT falls through to auto-detection.
+        for empty in ("", "   "):
+            with self.subTest(empty_ies_transport=empty):
+                ies_client._reset_transport_cache()
+                dns_err = urllib.error.URLError(
+                    socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+                )
+                with self._clean_transport_env({"IES_TRANSPORT": empty}), \
+                     patch.object(ies_client.shutil, "which", return_value="/usr/bin/gcloud"), \
+                     patch.object(ies_client.urllib.request, "urlopen", side_effect=dns_err) as probe:
+                    self.assertIs(ies_client._get_transport(), qbo_client)
+                probe.assert_called_once()
 
     def test_gcloud_lazy_lookup_raises_clear_error_when_missing(self):
         with patch.object(qbo_client, "GCLOUD", None), \
@@ -1037,6 +1569,18 @@ assert qbo_client_rest._TOKEN_CACHE.get("envision") is None
 qbo_client_rest._TOKEN_CACHE.set("envision", "tok-to-clear", "val-qbo-realm-id", 3600)
 qbo_client_rest.clear_token_cache("envision")
 assert qbo_client_rest._TOKEN_CACHE.get("envision") is None
+
+# Verify standalone _gce_token honors GCE_METADATA_HOST and rejects invalid hosts.
+with patch.dict(os.environ, {{"GCE_METADATA_HOST": "127.0.0.1:9090"}}, clear=True), \\
+     patch.object(qbo_client_rest.urllib.request, "urlopen", return_value=_resp({{"access_token": "custom-standalone"}})) as http:
+    assert qbo_client_rest._gce_token() == "custom-standalone"
+    assert http.call_args.args[0].full_url == "http://127.0.0.1:9090/computeMetadata/v1/instance/service-accounts/default/token"
+with patch.dict(os.environ, {{"GCE_METADATA_HOST": "ftp://bad"}}, clear=True):
+    try:
+        qbo_client_rest._gce_token()
+        raise AssertionError("expected ValueError for invalid GCE_METADATA_HOST")
+    except ValueError:
+        pass
 
 # Also verify SCRIPT_B64 exec() pattern with empty globals dict (no __package__ or __name__).
 with open({standalone_path!r}, "r", encoding="utf-8") as fh:
