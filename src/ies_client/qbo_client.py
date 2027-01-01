@@ -14,7 +14,6 @@ IAM on the per-company secrets is the access-control boundary. Every call
 requires an explicit company (or opt-in via `company=from_env()`).
 """
 
-import base64
 import json
 import logging
 import math

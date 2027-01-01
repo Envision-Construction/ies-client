@@ -31,6 +31,7 @@ Both transports enforce the same safety invariants:
 
 ## Known consumers
 
+- `ap-approvals` (AP bill approvals; at import it registers an extra `envision-ap` company in each transport's `COMPANIES`, which works only while `COMPANIES` stays the one dict that company resolution reads)
 - `ap-response-bot`
 - `asset-tracker`
 - `gcpay-sync` (GCPay↔QBO bill/PO sync)
